@@ -1,88 +1,79 @@
 import json
-import pickle
 import faiss
 import numpy as np
+import pickle
+import config
 from sentence_transformers import SentenceTransformer
 from pathlib import Path
 
-# --- Configuration ---
-# Input: Where  JSON chunk files are located
-CHUNKS_DIR = Path("data/chunks")
-
-# Output: Where the database will be saved
-DB_DIR = Path("data/db")
-DB_DIR.mkdir(parents=True, exist_ok=True) # Create folder if it doesn't exist
-
-INDEX_FILE = DB_DIR / "faiss_index.bin"
-META_FILE = DB_DIR / "chunk_metadata.pkl"
+def generate_context_string(chunk):
+    # Check for Act/Bill fields
+    if "act_id" in chunk:
+        law = chunk.get('law', 'Unknown Law')
+        sec = chunk.get('section', '')
+        text = chunk.get('chunk_text', '')
+        return f"LAW: {law} | SECTION: {sec} | TEXT: {text}"
+    
+    # Check for Case fields
+    elif "doc_type" in chunk or "num" in chunk:
+        court = "Supreme Court" if "supreme" in str(chunk.get('doc_type', '')).lower() else "Court of Appeal"
+        case_no = chunk.get('num', 'Unknown Case')
+        judge = chunk.get('judgement_by', '')
+        text = chunk.get('chunk_text', '')
+        return f"COURT: {court} | CASE: {case_no} | JUDGE: {judge} | TEXT: {text}"
+    
+    # Fallback
+    return f"TEXT: {chunk.get('chunk_text', '')}"
 
 def create_db():
-    # 1. Gather all chunks from all JSON files in data/chunks
+    print("--- BUILDING VECTOR DB ---")
+    
     all_chunks = []
     
-    # Check if directory exists
-    if not CHUNKS_DIR.exists():
-        print(f"Error: Directory '{CHUNKS_DIR}' not found. Run chunk_text.py first.")
-        return
-
-    # Find all files ending in _chunks.json
-    json_files = list(CHUNKS_DIR.glob("*_chunks.json"))
+    # Recursively find ALL .json files in data/chunks/ and its subfolders
+    print(f"Scanning {config.CHUNKS_DIR}...")
+    json_files = list(config.CHUNKS_DIR.rglob("*.json"))
     
     if not json_files:
-        print(f"Error: No JSON files found in {CHUNKS_DIR}.")
+        print("No chunk files found.")
         return
 
-    print(f"Found {len(json_files)} chunk files. Loading data...")
-
-    # Loop through files and combine them
-    for json_file in json_files:
-        print(f" -> Reading {json_file.name}...")
+    for jf in json_files:
         try:
-            with open(json_file, "r", encoding="utf-8") as f:
-                file_data = json.load(f)
-                all_chunks.extend(file_data)
+            with open(jf, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+                if isinstance(data, list):
+                    all_chunks.extend(data)
         except Exception as e:
-            print(f"Skipping {json_file.name} due to error: {e}")
+            print(f"Skipping {jf.name}: {e}")
 
-    print(f"Total chunks collected: {len(all_chunks)}")
+    print(f"Loaded {len(all_chunks)} chunks.")
+    if not all_chunks: return
 
-    if not all_chunks:
-        print("No valid chunks found to process.")
-        return
-
-    # 2. Extract text for embedding
-    #  combine Law Name + Section + Text to give the AI better context
-    texts = [f"{c['law']} {c['section']}: {c['text']}" for c in all_chunks]
-
-    # 3. Load the AI Model
-    print("Loading AI model (all-MiniLM-L6-v2)...")
-    model = SentenceTransformer('all-MiniLM-L6-v2')
-
-    # 4. Create Embeddings (Vectors)
-    print("Generating vectors (this may take a moment)...")
+    # Generate Embeddings
+    print("Preparing context strings...")
+    texts = [generate_context_string(c) for c in all_chunks]
+    
+    print(f"Loading Model {config.EMBEDDING_MODEL}...")
+    model = SentenceTransformer(config.EMBEDDING_MODEL)
+    
+    print("Encoding...")
     embeddings = model.encode(texts, show_progress_bar=True)
 
-    # 5. Create FAISS Index (The Database)
-    print("Building Vector Index...")
-    dimension = embeddings.shape[1]  # 384 dimensions
+    # Build FAISS
+    dimension = embeddings.shape[1]
     index = faiss.IndexFlatL2(dimension)
-    
-    # Add vectors to the index
     index.add(np.array(embeddings))
 
-    # 6. Save Everything
-    print(f"Saving database to {DB_DIR}...")
+    # Save
+    index_path = config.DB_DIR / "faiss_index.bin"
+    meta_path = config.DB_DIR / "metadata.pkl"
     
-    # Save the mathematical index
-    faiss.write_index(index, str(INDEX_FILE))
-    
-    # Save the readable text (metadata)
-    with open(META_FILE, "wb") as f:
+    faiss.write_index(index, str(index_path))
+    with open(meta_path, 'wb') as f:
         pickle.dump(all_chunks, f)
         
-    print("SUCCESS! Database built.")
-    print(f" - Index saved: {INDEX_FILE}")
-    print(f" - Metadata saved: {META_FILE}")
+    print(f"DB Saved to {config.DB_DIR}")
 
 if __name__ == "__main__":
     create_db()
